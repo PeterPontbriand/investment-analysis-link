@@ -5,6 +5,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -19,9 +20,16 @@ struct Peer {
     port: u16,
 }
 
+/// A port of its own for each test computer. A computer that is not paired does not hold its port, so the ports
+/// lie below the range that systems give to outgoing connections and to "any free port".
 fn free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: AtomicU16 = AtomicU16::new(21_000);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn open(folder: &TempDir, port: u16, name: &str) -> Arc<Node> {
