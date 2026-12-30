@@ -153,7 +153,7 @@ pub async fn run(
                 if replies.send(Reply::Waiting { address }).await.is_ok() {
                     relay(events, &replies, &mut answers).await;
                 }
-                node.cancel_add().await;
+                node.close_abandoned_window().await;
                 return;
             }
             Err(failure) => Err(failure),

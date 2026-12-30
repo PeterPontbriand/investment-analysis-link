@@ -44,6 +44,10 @@ pub enum Failure {
     AlreadyPaired,
     /// The address is not one of the local network.
     BadAddress,
+    /// This computer has no address on a local network.
+    NoNetwork,
+    /// A pairing is already running here.
+    Busy,
     /// No paired computer has this name.
     UnknownComputer,
     /// Several paired computers have this name.
@@ -67,6 +71,8 @@ impl std::fmt::Display for Failure {
             Self::Expired => "The time to pair ran out, so nothing was paired.",
             Self::AlreadyPaired => "This computer is already paired. Use \"leave\" first.",
             Self::BadAddress => "Give the other computer's address on your local network.",
+            Self::NoNetwork => "This computer has no address on a local network.",
+            Self::Busy => "This computer is already pairing. Wait until that ends.",
             Self::UnknownComputer => "No paired computer has that name.",
             Self::AmbiguousName => {
                 "Several paired computers have that name. Use the ID that \"list\" shows."
@@ -620,9 +626,17 @@ impl Node {
         self: &Arc<Self>,
         name: Option<&str>,
     ) -> Result<(SocketAddrV4, mpsc::Receiver<PairingEvent>), Failure> {
-        let ip = self.config.reach.own_address().ok_or(Failure::BadAddress)?;
+        let ip = self.config.reach.own_address().ok_or(Failure::NoNetwork)?;
         let (events, receiver) = mpsc::channel(4);
         let mut state = self.state.lock().await;
+        if state.joining
+            || state
+                .window
+                .as_ref()
+                .is_some_and(|window| !window.events.is_closed())
+        {
+            return Err(Failure::Busy);
+        }
         self.rename_if_alone(&mut state, name)?;
         state.windows_opened += 1;
         let serial = state.windows_opened;
@@ -671,11 +685,19 @@ impl Node {
         }
     }
 
-    /// Close an open "Add a computer", for a user who stops waiting.
-    pub async fn cancel_add(self: &Arc<Self>) {
+    /// Close an "Add a computer" whose events nobody reads any more, for a user who stops waiting.
+    ///
+    /// A window that another command opened since then stays open.
+    pub async fn close_abandoned_window(self: &Arc<Self>) {
         let mut state = self.state.lock().await;
-        state.window = None;
-        let _ = self.update_listener(&mut state).await;
+        if state
+            .window
+            .as_ref()
+            .is_some_and(|window| window.events.is_closed())
+        {
+            state.window = None;
+            let _ = self.update_listener(&mut state).await;
+        }
     }
 
     async fn host_pairing<S: AsyncRead + AsyncWrite + Unpin>(
@@ -800,6 +822,9 @@ impl Node {
             let mut state = self.state.lock().await;
             if state.roster.others(&self.id()).next().is_some() {
                 return Err(Failure::AlreadyPaired);
+            }
+            if state.joining || state.window.is_some() {
+                return Err(Failure::Busy);
             }
             self.rename_if_alone(&mut state, name)?;
             state.joining = true;

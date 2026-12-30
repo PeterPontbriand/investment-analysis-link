@@ -54,7 +54,7 @@ Each computer keeps the whole group: for each computer a name, a certificate, a 
 ## Limits
 
 - Any member can add a computer. So a member that is taken over can add more computers until you remove it.
-- A computer that you removed and that another member added again while it was off the group can be removed again by a member that has not met that member yet.
+- A member that did not hear of a removal can add the computer again. The removal then wins when the members meet. Add the computer once more.
 - A computer finds another by its last address. Until the link finds computers by itself, a computer whose address changed is found again when it connects first.
 - The TLS library's `ring` provider has no post-quantum key exchange.
 

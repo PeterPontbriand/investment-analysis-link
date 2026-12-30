@@ -1,5 +1,8 @@
 //! The pairing number and the group's merge and admission rules.
 
+// A test fails by panicking.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 use std::net::Ipv4Addr;
 
 use investment_analysis_link::identity::Identity;

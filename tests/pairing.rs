@@ -1,5 +1,8 @@
 //! Pairing, the group and the encrypted connection between real nodes on the loopback address.
 
+// A test fails by panicking.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::sync::Arc;
 
@@ -283,6 +286,18 @@ async fn the_commands_reach_a_running_service() {
     assert_eq!(computers.len(), 2);
     hosting.abort();
     joining.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_add_a_computer_runs_at_a_time() {
+    let a = peer("Desk");
+    let (_, first) = a.node.add(None).await.unwrap();
+    assert!(matches!(a.node.add(None).await, Err(Failure::Busy)));
+    drop(first);
+    let (_, _second) = a.node.add(None).await.unwrap();
+    // The end of the first command does not close the second window.
+    a.node.close_abandoned_window().await;
+    assert!(a.node.port().await.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]
