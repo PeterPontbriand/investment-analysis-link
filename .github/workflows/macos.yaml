@@ -1,0 +1,32 @@
+name: macOS (advisory)
+
+# macOS is a preview platform, so this check is advisory: no merge and no release waits for it. It runs after a push to
+# main and by hand. The watchdog cancels the run when GitHub gives no macOS runner within 20 minutes.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos-watchdog:
+    name: Watchdog
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/macos-watchdog.yaml
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
