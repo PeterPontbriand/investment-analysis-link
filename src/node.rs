@@ -1,5 +1,6 @@
 //! One computer's link: its identity, its group, pairing and the connections to the other members.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
@@ -10,7 +11,7 @@ use std::time::Duration;
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
@@ -18,8 +19,12 @@ use crate::identity::{Identity, fingerprint, from_hex, to_hex};
 use crate::net::Reach;
 use crate::pairing::{Party, Side, commitment, comparison_number, new_nonce};
 use crate::roster::{Member, Roster, checked_name};
+use crate::services::Services;
 use crate::tls::Tls;
 use crate::wire::{self, Message};
+
+mod forward;
+pub use forward::{FIRST_LOCAL_PORT, MAX_STREAMS, Route};
 
 /// How long "Add a computer" stays open, and how long a user has to answer.
 pub const PAIRING_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -54,6 +59,18 @@ pub enum Failure {
     AmbiguousName,
     /// The name is empty, too long or holds characters that cannot be shown.
     BadName,
+    /// The service does not run, and this command needs it.
+    NotRunning,
+    /// The service is not shared.
+    NotShared,
+    /// The service of that computer is not open here.
+    NotOpen,
+    /// The other computer does not answer.
+    Unreachable,
+    /// The local port that was used before is taken.
+    PortTaken,
+    /// The limit of services is reached.
+    TooMany,
     /// The connection or the data folder failed.
     Io(io::Error),
 }
@@ -78,9 +95,43 @@ impl std::fmt::Display for Failure {
                 "Several paired computers have that name. Use the ID that \"list\" shows."
             }
             Self::BadName => "That name cannot be used.",
+            Self::NotRunning => "The link does not run. Start it with \"ian-link serve\".",
+            Self::NotShared => "No service with that name is shared.",
+            Self::NotOpen => "That service is not open here.",
+            Self::Unreachable => "That computer does not answer.",
+            Self::PortTaken => {
+                "Another program uses the local address. Close the service, then open it again."
+            }
+            Self::TooMany => "Too many services. Remove one first.",
             Self::Io(error) => return write!(formatter, "The link failed: {error}"),
         };
         formatter.write_str(text)
+    }
+}
+
+impl Failure {
+    /// A fixed code that an app can act on.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotAdding => "not_adding",
+            Self::RefusedHere => "refused_here",
+            Self::RefusedThere => "refused_there",
+            Self::Expired => "expired",
+            Self::AlreadyPaired => "already_paired",
+            Self::BadAddress => "bad_address",
+            Self::NoNetwork => "no_network",
+            Self::Busy => "busy",
+            Self::UnknownComputer => "unknown_computer",
+            Self::AmbiguousName => "ambiguous_name",
+            Self::BadName => "bad_name",
+            Self::NotRunning => "not_running",
+            Self::NotShared => "not_shared",
+            Self::NotOpen => "not_open",
+            Self::Unreachable => "unreachable",
+            Self::PortTaken => "port_taken",
+            Self::TooMany => "too_many",
+            Self::Io(_) => "failed",
+        }
     }
 }
 
@@ -139,6 +190,10 @@ pub struct Config {
     pub port: u16,
     /// The name of this computer when it has none yet.
     pub name: String,
+    /// The first port that the local address of an opened service can get.
+    pub first_local_port: u16,
+    /// How long an app connection stays open with no bytes.
+    pub idle: Duration,
 }
 
 struct Window {
@@ -153,6 +208,9 @@ struct State {
     listener: Option<(u16, JoinHandle<()>)>,
     /// A join is running, so this computer listens to give the other one its port.
     joining: bool,
+    services: Services,
+    /// The local listeners of opened services, by computer and service: the port and the task.
+    forwards: HashMap<(String, String), (u16, JoinHandle<()>)>,
 }
 
 /// One computer's link.
@@ -162,6 +220,9 @@ pub struct Node {
     tls: Tls,
     state: Mutex<State>,
     inbound: Arc<Semaphore>,
+    streams: Arc<Semaphore>,
+    /// Tells every open connection to check again that it is still allowed.
+    changed: watch::Sender<()>,
 }
 
 /// Stop the listener and wait until its port is free.
@@ -249,6 +310,8 @@ impl Node {
             windows_opened: 0,
             listener: None,
             joining: false,
+            services: Services::load(&config.folder)?,
+            forwards: HashMap::new(),
         };
         Ok(Arc::new(Self {
             config,
@@ -256,6 +319,8 @@ impl Node {
             tls,
             state: Mutex::new(state),
             inbound: Arc::new(Semaphore::new(MAX_INBOUND)),
+            streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+            changed: watch::Sender::new(()),
         }))
     }
 
@@ -275,7 +340,9 @@ impl Node {
     }
 
     fn save(&self, roster: &Roster) -> io::Result<()> {
-        roster.save(&self.config.folder)
+        roster.save(&self.config.folder)?;
+        self.changed.send_replace(());
+        Ok(())
     }
 
     fn name_in(&self, roster: &Roster) -> String {
@@ -289,6 +356,9 @@ impl Node {
     fn reset(&self, state: &mut State) -> io::Result<()> {
         let name = self.name_in(&state.roster);
         state.roster = Roster::alone(&self.identity, &name)?;
+        // A later group gets nothing that was shared with this one.
+        state.services = Services::default();
+        state.services.save(&self.config.folder)?;
         self.save(&state.roster)
     }
 
@@ -305,6 +375,7 @@ impl Node {
 
     /// Listen when a window is open or the computer is paired, and only then.
     async fn update_listener(self: &Arc<Self>, state: &mut State) -> io::Result<()> {
+        self.prune_forwards(state).await?;
         let paired = state.roster.others(&self.id()).next().is_some();
         let needed = paired || state.window.is_some() || state.joining;
         if !needed {
@@ -332,6 +403,11 @@ impl Node {
         let mut state = self.state.lock().await;
         state.window = None;
         stop_listening(&mut state).await;
+        for (_, (_, task)) in state.forwards.drain() {
+            task.abort();
+            let _ = task.await;
+        }
+        self.changed.send_replace(());
     }
 
     /// Boxed, because a connection can start or stop the listener, which would make the future's type contain itself.
@@ -362,15 +438,30 @@ impl Node {
             let node = Arc::clone(&self);
             tokio::spawn(async move {
                 // A failed connection needs no report: the other computer gets its own error.
-                let _ = node.answer(stream, *peer.ip()).await;
-                drop(permit);
+                let _ = node.answer(stream, *peer.ip(), permit).await;
             });
         }
     }
 
-    async fn answer(self: Arc<Self>, stream: TcpStream, ip: Ipv4Addr) -> Result<(), Failure> {
+    async fn answer(
+        self: Arc<Self>,
+        stream: TcpStream,
+        ip: Ipv4Addr,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<(), Failure> {
         let (mut stream, certificate) = within(CONNECT_TIMEOUT, self.tls.accept(stream)).await?;
-        match receive(&mut stream).await? {
+        let request = receive(&mut stream).await?;
+        match request {
+            Message::Find { service } => {
+                let peer = fingerprint(&certificate);
+                self.answer_service(stream, &peer, &service, false).await
+            }
+            Message::Connect { service } => {
+                // A passed connection lasts long. It counts against its own limit.
+                drop(permit);
+                let peer = fingerprint(&certificate);
+                self.answer_service(stream, &peer, &service, true).await
+            }
             Message::PairCommit { commitment } => {
                 self.host_pairing(stream, certificate, ip, commitment).await
             }
@@ -414,10 +505,10 @@ impl Node {
         };
         if state.roster.active(&self.id()).is_none() {
             self.reset(&mut state)?;
-            self.update_listener(&mut state).await?;
         } else {
             self.save(&state.roster)?;
         }
+        self.update_listener(&mut state).await?;
         Ok(reply)
     }
 
@@ -554,24 +645,33 @@ impl Node {
         computers
     }
 
+    /// The other paired computer with this name, or whose ID starts with this text: its ID and name.
+    fn computer_in(&self, roster: &Roster, wanted: &str) -> Result<(String, String), Failure> {
+        let own = self.id();
+        let matches: Vec<_> = roster
+            .others(&own)
+            .filter(|(id, member)| {
+                member.name == wanted || (wanted.len() >= 8 && id.starts_with(wanted))
+            })
+            .map(|(id, member)| (id.clone(), member.name.clone()))
+            .collect();
+        match matches.as_slice() {
+            [] => Err(Failure::UnknownComputer),
+            [one] => Ok(one.clone()),
+            _ => Err(Failure::AmbiguousName),
+        }
+    }
+
+    async fn other_computer(&self, wanted: &str) -> Result<(String, String), Failure> {
+        self.computer_in(&self.state.lock().await.roster, wanted)
+    }
+
     /// Remove a paired computer, named or by the start of its ID, and tell the others.
     pub async fn remove(self: &Arc<Self>, wanted: &str) -> Result<String, Failure> {
         let (name, ids) = {
             let mut state = self.state.lock().await;
             let own = self.id();
-            let matches: Vec<_> = state
-                .roster
-                .others(&own)
-                .filter(|(id, member)| {
-                    member.name == wanted || (wanted.len() >= 8 && id.starts_with(wanted))
-                })
-                .map(|(id, member)| (id.clone(), member.name.clone()))
-                .collect();
-            let (id, name) = match matches.as_slice() {
-                [] => return Err(Failure::UnknownComputer),
-                [one] => one.clone(),
-                _ => return Err(Failure::AmbiguousName),
-            };
+            let (id, name) = self.computer_in(&state.roster, wanted)?;
             // The removed computer is told too, so that it forgets the group.
             let ids: Vec<_> = state
                 .roster
@@ -946,6 +1046,7 @@ impl Node {
     /// Run until the caller drops the future: listen when paired and keep the group up to date.
     pub async fn serve(self: &Arc<Self>) -> io::Result<()> {
         self.listen_as_needed().await?;
+        self.start_forwards().await;
         loop {
             self.sync_all().await;
             self.listen_as_needed().await?;

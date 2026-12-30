@@ -11,8 +11,8 @@
 | Unit | Scope | Status | Completed |
 | :--- | :--- | :--- | :--- |
 | LINK.1 | [Pairing and the encrypted connection](#link1--pairing-and-the-encrypted-connection) | Complete | 2026-12-30 |
-| LINK.2 | [Passing messages between applications](#link2--passing-messages-between-applications) | Next | |
-| LINK.3 | [Finding computers and login start](#link3--finding-computers-and-login-start) | Planned | |
+| LINK.2 | [Passing messages between applications](#link2--passing-messages-between-applications) | Complete | 2026-12-30 |
+| LINK.3 | [Finding computers and login start](#link3--finding-computers-and-login-start) | Next | |
 
 ## LINK.1 — Pairing and the encrypted connection
 
@@ -25,16 +25,16 @@
 ## LINK.2 — Passing messages between applications
 
 - **Problem:** an application on one computer cannot reach an application on another.
-- **Decision:** the link gives a front-end application an address on its own computer that leads to the application on the other computer. An application that offers a service tells its local link its name and local port while it runs. Both links pass the requests on, and store and log no content.
-- **Scope:** the local interface for applications and the passing of requests, the Assistant's requests to a model on another computer included.
-- **Branch:** not started.
-- **Detail:** ⚠ no slice plan yet.
+- **Decision:** the link gives a front-end application an address on its own computer that leads to the application on the other computer. Both links copy the bytes, and read, store and log none of them. Applications use `ian-link` commands with JSON output.
+- **Scope:** share, open, close and the passing of connections, the Assistant's requests to a model on another computer included.
+- **Branch:** `feat/link-2-passing`.
+- **Detail:** [spec](specs/link-2.md), [protocol](PROTOCOL.md#passing-connections) and [commands](COMMANDS.md).
 
 ## LINK.3 — Finding computers and login start
 
 - **Problem:** the user types an address, and starts the service by hand.
 - **Decision:** the link finds computers with `mdns-sd`; typing an address stays as the fallback. The link starts at login, and on Linux it can run with no login.
-- **Scope:** discovery, login start and the releases that the Suite installer installs.
+- **Scope:** discovery, login start and the releases that the Suite installer installs. The Suite Manager, today's Suite installer, also needs the commands `status`, start, stop and start at sign-in on or off, each with JSON output (project owner, 2026-12-30).
 - **Branch:** not started.
 - **Detail:** ⚠ no slice plan yet.
 
@@ -77,3 +77,19 @@ Approved by the project owner on 2026-12-30.
 - **LK16.** The Suite installer installs, updates and removes the link.
 - **LK17.** One Suite direction record names the link.
 - **LK18.** Order, as amended: the Engine removal, the Suite record, pairing and the encrypted connection, passing messages, the Engine host over the link, discovery and installer screens, then applications and models. The link work comes before any direct connection to a model on another computer.
+
+## Appendix B: decisions for LINK.2
+
+Approved by the project owner on 2026-12-30.
+
+- **LM1.** Pass bytes, not requests.
+- **LM2.** Applications use commands with JSON output. No local HTTP API.
+- **LM3.** A shared service stays shared until it is withdrawn.
+- **LM4.** `open` answers the local address and the `Host` value that the application sends.
+- **LM5.** A local address stays the same until `close`, also after a restart.
+- **LM6.** A local address listens on `127.0.0.1`. The other side connects to `127.0.0.1` and to a shared port only.
+- **LM7.** Every paired computer can reach every shared service. The link never shares a service by itself.
+- **LM8.** Removal closes open connections.
+- **LM9.** One encrypted connection for each application connection; at most 64, and 30 minutes with no bytes.
+- **LM10.** `share` and `open` need the running service.
+- **LM11.** The plan records the Suite Manager's commands under LINK.3.

@@ -55,6 +55,21 @@ pub enum Message {
         /// The receiver's group after the merge.
         roster: Roster,
     },
+    /// A member asks whether a service is shared.
+    Find {
+        /// The service's name.
+        service: String,
+    },
+    /// A member asks to connect to a shared service. After the answer, the connection carries the app's bytes.
+    Connect {
+        /// The service's name.
+        service: String,
+    },
+    /// The answer to `Find` and `Connect`.
+    Service {
+        /// The port of the service there, or `None` when it cannot be used.
+        port: Option<u16>,
+    },
     /// The request is refused.
     Refused {
         /// Whether the sender of the request was removed from the group.

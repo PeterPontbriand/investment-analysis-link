@@ -3,97 +3,13 @@
 // A test fails by panicking.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+mod common;
 
-use tempfile::TempDir;
-use tokio::sync::mpsc;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
+use common::{Peer, end, number, open, pair, pair_yes, peer};
 use investment_analysis_link::control::{self, Client, Command, Reply};
-use investment_analysis_link::net::Reach;
-use investment_analysis_link::node::{Computer, Config, Failure, Node, PairingEvent};
-
-struct Peer {
-    node: Arc<Node>,
-    folder: TempDir,
-    port: u16,
-}
-
-/// A port of its own for each test computer. A computer that is not paired does not hold its port, so the ports
-/// lie below the range that systems give to outgoing connections and to "any free port".
-fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(21_000);
-    loop {
-        let port = NEXT.fetch_add(1, Ordering::Relaxed);
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-}
-
-fn open(folder: &TempDir, port: u16, name: &str) -> Arc<Node> {
-    Node::open(Config {
-        folder: folder.path().to_path_buf(),
-        reach: Reach::Loopback,
-        port,
-        name: name.to_string(),
-    })
-    .unwrap()
-}
-
-fn peer(name: &str) -> Peer {
-    let folder = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let node = open(&folder, port, name);
-    Peer { node, folder, port }
-}
-
-type Answer = tokio::sync::oneshot::Sender<bool>;
-
-async fn number(events: &mut mpsc::Receiver<PairingEvent>) -> (String, String, Answer) {
-    match events.recv().await {
-        Some(PairingEvent::Number {
-            number,
-            name,
-            answer,
-        }) => (number, name, answer),
-        other => panic!("expected a number, got {other:?}"),
-    }
-}
-
-async fn end(events: &mut mpsc::Receiver<PairingEvent>) -> Result<String, Failure> {
-    match events.recv().await {
-        Some(PairingEvent::Joined { name }) => Ok(name),
-        Some(PairingEvent::Failed(failure)) => Err(failure),
-        other => panic!("expected the end, got {other:?}"),
-    }
-}
-
-/// Run one pairing with the two answers. Returns how each side ended.
-async fn pair(
-    host: &Peer,
-    joiner: &Peer,
-    host_accepts: bool,
-    joiner_accepts: bool,
-) -> (Result<String, Failure>, Result<String, Failure>) {
-    let (address, mut hosting) = host.node.add(None).await.unwrap();
-    let mut joining = joiner.node.join(address, None).await.unwrap();
-    let (host_number, host_sees, host_answer) = number(&mut hosting).await;
-    let (joiner_number, joiner_sees, joiner_answer) = number(&mut joining).await;
-    assert_eq!(host_number, joiner_number);
-    assert_eq!(host_number.len(), 6);
-    assert_ne!(host_sees, joiner_sees);
-    host_answer.send(host_accepts).unwrap();
-    joiner_answer.send(joiner_accepts).unwrap();
-    tokio::join!(end(&mut hosting), end(&mut joining))
-}
-
-async fn pair_yes(host: &Peer, joiner: &Peer) {
-    let (hosted, joined) = pair(host, joiner, true, true).await;
-    hosted.unwrap();
-    joined.unwrap();
-}
+use investment_analysis_link::node::{Computer, Failure};
 
 async fn names(peer: &Peer) -> Vec<String> {
     peer.node
@@ -288,7 +204,7 @@ async fn the_commands_reach_a_running_service() {
     assert!(matches!(join.reply().await.unwrap(), Reply::Joined { .. }));
 
     let mut list = Client::send(a.folder.path(), Command::List).await.unwrap();
-    let Reply::Computers { computers } = list.reply().await.unwrap() else {
+    let Reply::Computers { computers, .. } = list.reply().await.unwrap() else {
         panic!("expected the computers");
     };
     assert_eq!(computers.len(), 2);

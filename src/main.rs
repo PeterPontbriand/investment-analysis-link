@@ -3,13 +3,15 @@
 use std::io::{BufRead, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use serde::Serialize;
 use tokio::sync::mpsc;
 
-use investment_analysis_link::control::{self, Client, Command, Listed, Reply};
+use investment_analysis_link::control::{self, Client, Command, Listed, Open, Reply, Shared};
 use investment_analysis_link::net::{DEFAULT_PORT, Reach};
-use investment_analysis_link::node::{Config, Node};
+use investment_analysis_link::node::{Config, FIRST_LOCAL_PORT, Failure, Node};
 use investment_analysis_link::pairing::display_number;
 use investment_analysis_link::store;
 
@@ -17,6 +19,9 @@ use investment_analysis_link::store;
 #[derive(Parser)]
 #[command(name = "ian-link", version)]
 struct Arguments {
+    /// Answer with JSON, for another program.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     action: Action,
 }
@@ -42,8 +47,36 @@ enum Action {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Show your paired computers.
+    /// Show your paired computers and the services.
     List,
+    /// Let your paired computers use a service of this computer.
+    Share {
+        /// A name for it: lower-case letters, digits and hyphens.
+        service: String,
+        /// The port it listens on, on this computer.
+        port: u16,
+    },
+    /// Stop sharing a service.
+    Unshare {
+        /// The service's name.
+        service: String,
+    },
+    /// Give a service of another computer an address on this one.
+    Open {
+        /// The service's name.
+        service: String,
+        /// The computer's name, or the start of its ID.
+        #[arg(long = "on")]
+        computer: String,
+    },
+    /// Take that address back.
+    Close {
+        /// The service's name.
+        service: String,
+        /// The computer's name, or the start of its ID.
+        #[arg(long = "on")]
+        computer: String,
+    },
     /// Ask each paired computer whether it answers.
     Check,
     /// Remove a paired computer.
@@ -73,6 +106,8 @@ fn config(folder: std::path::PathBuf) -> Config {
         reach: Reach::LocalNetwork,
         port: DEFAULT_PORT,
         name: default_name(),
+        first_local_port: FIRST_LOCAL_PORT,
+        idle: Duration::from_secs(30 * 60),
     }
 }
 
@@ -126,9 +161,58 @@ fn print_computers(computers: &[Listed]) {
     }
 }
 
+fn print_services(computers: &[Listed], shared: &[Shared], opened: &[Open]) {
+    if !shared.is_empty() {
+        println!("Shared by this computer:");
+        for service in shared {
+            println!("  {} (port {})", service.service, service.port);
+        }
+    }
+    if !opened.is_empty() {
+        println!("Open here:");
+        for service in opened {
+            let name = computers
+                .iter()
+                .find(|computer| computer.id == service.computer)
+                .map_or(service.computer.as_str(), |computer| computer.name.as_str());
+            println!("  {} on {name}: {}", service.service, service.address);
+        }
+    }
+}
+
+/// The shape of the JSON answers. A change that only adds fields keeps the number.
+#[derive(Serialize)]
+struct Answer<'a> {
+    schema_version: u32,
+    #[serde(flatten)]
+    reply: &'a Reply,
+}
+
+/// Print a reply as one line of JSON. Returns whether the command succeeded.
+fn print_json(reply: &Reply) -> bool {
+    let answer = Answer {
+        schema_version: 1,
+        reply,
+    };
+    match serde_json::to_string(&answer) {
+        Ok(line) => println!("{line}"),
+        Err(error) => eprintln!("The link failed: {error}"),
+    }
+    !matches!(reply, Reply::Failed { .. })
+}
+
 /// Show each reply of a command. Returns whether the command succeeded.
-async fn follow(mut source: Source) -> bool {
+async fn follow(mut source: Source, json: bool) -> bool {
     while let Some(reply) = source.reply().await {
+        // A pairing needs a user, so it is never only JSON.
+        if json
+            && !matches!(
+                reply,
+                Reply::Waiting { .. } | Reply::Number { .. } | Reply::Joined { .. }
+            )
+        {
+            return print_json(&reply);
+        }
         match reply {
             Reply::Waiting { address } => {
                 println!("On the other computer, run:");
@@ -156,8 +240,36 @@ async fn follow(mut source: Source) -> bool {
                 }
                 return true;
             }
-            Reply::Computers { computers } => {
+            Reply::Computers {
+                computers,
+                shared,
+                opened,
+            } => {
                 print_computers(&computers);
+                print_services(&computers, &shared, &opened);
+                return true;
+            }
+            Reply::Sharing { service, port } => {
+                match port {
+                    Some(_) => println!("Your paired computers can now use \"{service}\"."),
+                    None => println!("\"{service}\" is no longer shared."),
+                }
+                return true;
+            }
+            Reply::Opened {
+                address,
+                host,
+                reached,
+            } => {
+                println!("Address: {address}");
+                println!("Host header: {host}");
+                if !reached {
+                    println!("That computer does not answer now.");
+                }
+                return true;
+            }
+            Reply::Closed => {
+                println!("Closed.");
                 return true;
             }
             Reply::Removed { name } => {
@@ -168,7 +280,7 @@ async fn follow(mut source: Source) -> bool {
                 println!("This computer is no longer paired.");
                 return true;
             }
-            Reply::Failed { message } => {
+            Reply::Failed { message, .. } => {
                 eprintln!("{message}");
                 return false;
             }
@@ -178,7 +290,7 @@ async fn follow(mut source: Source) -> bool {
     false
 }
 
-async fn run(action: Action) -> Result<bool, Box<dyn std::error::Error>> {
+async fn run(action: Action, json: bool) -> Result<bool, Box<dyn std::error::Error>> {
     let folder = store::data_dir()?;
     store::create_private_dir(&folder)?;
     let lock = store::try_lock(&folder)?;
@@ -209,10 +321,23 @@ async fn run(action: Action) -> Result<bool, Box<dyn std::error::Error>> {
             name,
         },
         Action::List => Command::List,
+        Action::Share { service, port } => Command::Share { service, port },
+        Action::Unshare { service } => Command::Unshare { service },
+        Action::Open { service, computer } => Command::Open { service, computer },
+        Action::Close { service, computer } => Command::Close { service, computer },
         Action::Check => Command::Check,
         Action::Remove { computer } => Command::Remove { computer },
         Action::Leave => Command::Leave,
     };
+    // A shared or opened service works only while the service runs.
+    if lock.is_some() && matches!(command, Command::Share { .. } | Command::Open { .. }) {
+        let reply = control::failed(&Failure::NotRunning);
+        if json {
+            return Ok(print_json(&reply));
+        }
+        eprintln!("{}", Failure::NotRunning);
+        return Ok(false);
+    }
     // The lock is held until the command ends, so only one process changes the data.
     let source = if lock.is_some() {
         let node = Node::open(config(folder))?;
@@ -223,12 +348,13 @@ async fn run(action: Action) -> Result<bool, Box<dyn std::error::Error>> {
     } else {
         Source::Service(Client::send(&folder, command).await?)
     };
-    Ok(follow(source).await)
+    Ok(follow(source, json).await)
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run(Arguments::parse().action).await {
+    let arguments = Arguments::parse();
+    match run(arguments.action, arguments.json).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
