@@ -12,6 +12,10 @@ Nothing is released yet. The link pairs computers, encrypts the connection betwe
 - The link uses private network addresses only. It opens nothing to the internet.
 - It holds no analysis, no user data and no model.
 
+## Test builds
+
+The [Package workflow](https://github.com/PeterPontbriand/investment-analysis-link/actions/workflows/package.yaml) builds `ian-link` for Windows (x86-64) and Linux (x86-64 and ARM64) after each change to the program on `main`. Open a run and download the file for your system. You must be signed in to GitHub. On Linux, unpack it with `tar -xzf`. These builds are for testing and are not releases.
+
 ## Run it from source
 
 You need [Rust](https://rustup.rs/). Cargo installs the pinned release by itself.
