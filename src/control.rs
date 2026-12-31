@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 use crate::identity::to_hex;
 use crate::node::{Computer, Failure, Node, PairingEvent};
 use crate::pairing::new_nonce;
+use crate::services::Services;
 use crate::store::write_private;
 use crate::wire;
 
@@ -39,8 +40,34 @@ pub enum Command {
         /// A name for this computer.
         name: Option<String>,
     },
-    /// List the paired computers.
+    /// List the paired computers and the services.
     List,
+    /// Share a service of this computer.
+    Share {
+        /// Its name.
+        service: String,
+        /// The port it listens on, on this computer.
+        port: u16,
+    },
+    /// Stop sharing a service.
+    Unshare {
+        /// Its name.
+        service: String,
+    },
+    /// Give a service of another computer a local address.
+    Open {
+        /// The service's name.
+        service: String,
+        /// The computer's name, or the start of its ID.
+        computer: String,
+    },
+    /// Take that local address back.
+    Close {
+        /// The service's name.
+        service: String,
+        /// The computer's name, or the start of its ID.
+        computer: String,
+    },
     /// Ask each paired computer whether it answers.
     Check,
     /// Remove a paired computer.
@@ -77,7 +104,29 @@ pub enum Reply {
     Computers {
         /// One entry for each.
         computers: Vec<Listed>,
+        /// The services that this computer shares.
+        shared: Vec<Shared>,
+        /// The services of other computers that are open here.
+        opened: Vec<Open>,
     },
+    /// A service is shared, or no longer shared.
+    Sharing {
+        /// Its name.
+        service: String,
+        /// Its port, or `None` when it is no longer shared.
+        port: Option<u16>,
+    },
+    /// A service of another computer has a local address.
+    Opened {
+        /// The address an app connects to.
+        address: SocketAddrV4,
+        /// The `Host` header an app sends.
+        host: SocketAddrV4,
+        /// Whether the other computer answered now.
+        reached: bool,
+    },
+    /// The local address was taken back.
+    Closed,
     /// A computer was removed.
     Removed {
         /// Its name.
@@ -87,6 +136,8 @@ pub enum Reply {
     Left,
     /// The command failed.
     Failed {
+        /// A fixed code that an app can act on.
+        reason: String,
         /// What a user reads.
         message: String,
     },
@@ -117,6 +168,28 @@ impl From<Computer> for Listed {
             reached: computer.reached,
         }
     }
+}
+
+/// One service in [`Reply::Computers`] that this computer shares.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Shared {
+    /// Its name.
+    pub service: String,
+    /// Its port on this computer.
+    pub port: u16,
+}
+
+/// One service in [`Reply::Computers`] that is open here.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Open {
+    /// The service's name.
+    pub service: String,
+    /// The ID of its computer.
+    pub computer: String,
+    /// The address an app connects to.
+    pub address: SocketAddrV4,
+    /// The `Host` header an app sends.
+    pub host: SocketAddrV4,
 }
 
 /// The user's answer to [`Reply::Number`].
@@ -165,8 +238,37 @@ pub async fn run(
             }
             Err(failure) => Err(failure),
         },
-        Command::List => Ok(listed(node.computers().await)),
-        Command::Check => Ok(listed(node.check().await)),
+        Command::List => {
+            let computers = node.computers().await;
+            Ok(listed(computers, node.services().await))
+        }
+        Command::Check => {
+            let computers = node.check().await;
+            Ok(listed(computers, node.services().await))
+        }
+        Command::Share { service, port } => {
+            node.share(&service, port).await.map(|()| Reply::Sharing {
+                service,
+                port: Some(port),
+            })
+        }
+        Command::Unshare { service } => node.unshare(&service).await.map(|()| Reply::Sharing {
+            service,
+            port: None,
+        }),
+        Command::Open { service, computer } => {
+            node.open_service(&service, &computer)
+                .await
+                .map(|route| Reply::Opened {
+                    address: route.address,
+                    host: route.host,
+                    reached: route.reached,
+                })
+        }
+        Command::Close { service, computer } => node
+            .close(&service, &computer)
+            .await
+            .map(|()| Reply::Closed),
         Command::Remove { computer } => node
             .remove(&computer)
             .await
@@ -177,15 +279,33 @@ pub async fn run(
     let _ = replies.send(reply).await;
 }
 
-fn failed(failure: &Failure) -> Reply {
+/// The reply for a command that failed.
+pub fn failed(failure: &Failure) -> Reply {
     Reply::Failed {
+        reason: failure.code().to_string(),
         message: failure.to_string(),
     }
 }
 
-fn listed(computers: Vec<Computer>) -> Reply {
+fn listed(computers: Vec<Computer>, services: Services) -> Reply {
+    let local = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
     Reply::Computers {
         computers: computers.into_iter().map(Listed::from).collect(),
+        shared: services
+            .shared
+            .into_iter()
+            .map(|(service, port)| Shared { service, port })
+            .collect(),
+        opened: services
+            .opened
+            .into_iter()
+            .map(|opened| Open {
+                service: opened.service,
+                computer: opened.computer,
+                address: local(opened.local_port),
+                host: local(opened.remote_port),
+            })
+            .collect(),
     }
 }
 

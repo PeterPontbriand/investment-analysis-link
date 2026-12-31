@@ -2,7 +2,7 @@
 
 Investment Analysis Link connects the computers of one user on their local network. It is part of the [Investment Analysis Suite](https://github.com/PeterPontbriand/investment-analysis-suite).
 
-Nothing is released yet. The link pairs computers and encrypts the connection between them. It does not pass messages between applications yet; the [plan](docs/PLAN.md) gives the order.
+Nothing is released yet. The link pairs computers, encrypts the connection between them and passes the connections of applications. It does not find computers or start by itself yet; the [plan](docs/PLAN.md) gives the order.
 
 ## What it does
 
@@ -24,6 +24,9 @@ cargo run -- list                show the paired computers
 cargo run -- check               ask each paired computer whether it answers
 cargo run -- remove NAME         remove a computer
 cargo run -- leave               remove this computer from the group
+cargo run -- share ollama 11434  let your other computers use a service of this computer
+cargo run -- open ollama --on Desk
+                                 give that service an address on this computer
 ```
 
 A system firewall may ask you once to let `ian-link` accept connections. Allow it for private networks.
@@ -34,6 +37,7 @@ The link keeps its files in `%LOCALAPPDATA%\InvestmentAnalysis\Link` on Windows 
 
 - [Plan](docs/PLAN.md)
 - [Protocol](docs/PROTOCOL.md)
+- [Commands for applications](docs/COMMANDS.md)
 - [Rules for contributors and agents](AGENTS.md)
 
 ## License

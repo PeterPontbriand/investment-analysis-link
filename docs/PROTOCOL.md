@@ -58,6 +58,22 @@ Each computer keeps the whole group: for each computer a name, a certificate, a 
 - A computer finds another by its last address. Until the link finds computers by itself, a computer whose address changed is found again when it connects first.
 - The TLS library's `ring` provider has no post-quantum key exchange.
 
+## Passing connections
+
+A computer shares a service: a name and a port on that computer. Another computer opens it and gets a local address.
+
+- The local address is on `127.0.0.1`, on a port from 29340. It stays the same until it is closed, also after a restart.
+- For each connection to the local address, the link makes one connection to the other computer and sends `connect` with the service's name.
+- The other computer checks that the sender is a member and that the service is shared. It connects to the service on `127.0.0.1` only. It answers `service` with the service's port, or with no port.
+- Then both links copy the bytes both ways. They read, store and log none of them.
+- `find` asks for the port without a connection to the service.
+- A member that does not know the sender yet answers `refused`. The sender then sends its group and asks once more.
+- A connection closes after 30 minutes with no bytes. A computer passes at most 64 connections at a time.
+- A connection closes when a computer is removed or leaves, when the service is no longer shared, or when it is closed where it was opened.
+- A computer that leaves the group, or is removed, forgets what it shared and opened.
+
+Every member can reach every shared service. A service that has no access control of its own, such as Ollama, is protected by the pairing only. So the link shares nothing by itself.
+
 ## Commands and the service
 
 `ian-link serve` is the service. The other commands talk to it on the loopback address with a token from a private file. This channel is internal: applications do not use it. Without a running service, a command does the work itself.

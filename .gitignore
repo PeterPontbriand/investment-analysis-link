@@ -1,3 +1,11 @@
 /target/
 .tmp/
 __pycache__/
+/smoke/
+# Keys and the files of a running link never belong in the repository.
+*.key
+*.cer
+control.json
+group.json
+services.json
+link.lock
